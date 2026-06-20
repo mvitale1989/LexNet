@@ -1,0 +1,17 @@
+libnss_lexnet.so.2
+lexnet-resolve
+
+# autotools
+configure
+Makefile.in
+aclocal.m4
+autom4te.cache
+install-sh
+missing
+
+# nix
+result
+
+# editors
+**.swp
+.vscode

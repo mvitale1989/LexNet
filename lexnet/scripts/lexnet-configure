@@ -1,0 +1,117 @@
+#!/bin/bash
+set -eu -o pipefail
+
+# TODO add some logging messages
+# TODO consider adding exclusive locking, in case of manual runs
+
+# If run outside of systemd, create a directory, and mark it for cleanup
+if [ -z "${RUNTIME_DIRECTORY:-}" ]; then
+        RUNTIME_DIRECTORY=$(mktemp -d)
+        RUNTIME_DIRECTORY_CLEANUP=y
+fi
+
+# Set script variables
+LEXID_OUTPUT="/run/lexnet/lexid"
+LEXID_CERT="/var/lexnet/lexid.pem"
+LEXID_CERT_PRIVATECOPY="${RUNTIME_DIRECTORY}/lexid.pem"
+LEXID_CERT_DER_PRIVATECOPY="${RUNTIME_DIRECTORY}/lexid.der"
+NETPLAN_CONFIG="/run/netplan/10-lexnet.yaml"
+AVAHI_CONFIG="/run/lexnet/avahi/avahi-daemon.conf"
+AVAHI_ANNOUNCE="/run/lexnet/avahi/services/.next/_announcev1.service"
+
+# Avoid TOCTOU (time-of-check, time-of-use) vuln by copying the cert to a private location
+# Then validate the cert, and if valid, extract its first SAN
+cp "$LEXID_CERT" "$LEXID_CERT_PRIVATECOPY"
+if ! step certificate verify --roots=/etc/lexnet/ca "$LEXID_CERT_PRIVATECOPY" >&/dev/null; then
+        echo "Error: cert invalid" >&2
+        exit 1
+fi
+LEXID=$(openssl x509 -in "$LEXID_CERT_PRIVATECOPY" | cfssl certinfo -cert - | jq -r '.sans[]' | head -n1)
+LEXID_HOSTID="$(cut -d. -f1 <<<$LEXID)"
+LEXID_DOMAIN="$(cut -d. -f2- <<<$LEXID)"
+LEXID_ADDRESS=$(lexnet-resolve "$LEXID")
+
+# Configure the network
+envsubst >"$NETPLAN_CONFIG" <<EOF
+---
+network:
+  version: 2
+  renderer: networkd
+  dummy-devices:
+    lexnet-lo:
+      addresses:
+      - &loaddr "${LEXID_ADDRESS}/128"
+      link-local: []
+      routes:
+      - to: *loaddr
+        type: local
+        metric: 128
+  vrfs:
+    lexnet:
+      table: 130
+      interfaces: [lexnet-lo]
+EOF
+chmod 0600 "$NETPLAN_CONFIG"
+
+# Configure avahi
+cat >"$AVAHI_CONFIG" <<EOF
+[server]
+domain-name=$LEXID_DOMAIN
+use-ipv4=no
+use-ipv6=yes
+allow-point-to-point=no
+
+[wide-area]
+enable-wide-area=no
+
+[publish]
+disable-publishing=no
+disable-user-service-publishing=yes
+publish-addresses=yes
+publish-hinfo=no
+publish-workstation=yes # TODO disable
+publish-domain=no
+
+[reflector]
+enable-reflector=no
+EOF
+
+# Produce lexid certificate block array, and configure announce service
+openssl x509 -in "$LEXID_CERT" -outform DER -out "$LEXID_CERT_DER_PRIVATECOPY"
+declare -a LEXID_CERT_DER_CHUNKS
+CHUNK_SIZE=180
+CHUNK_COUNT=0
+while read CHUNK <<<"$(dd if=$LEXID_CERT_DER_PRIVATECOPY bs=$CHUNK_SIZE count=1 skip=$CHUNK_COUNT | base64 -w0)"; do
+	[ -n "$CHUNK" ] || break
+	CHUNK_COUNT=$((CHUNK_COUNT+1))
+	LEXID_CERT_DER_CHUNKS+=("$CHUNK")
+done
+cat >"$AVAHI_ANNOUNCE" <<EOF
+<service-group>
+<name>$LEXID_HOSTID</name>
+<service>
+  <type>_lexnet._tcp</type>
+  <subtype>_announcev1._sub._lexnet._tcp</subtype>
+  <host-name>$LEXID</host-name>
+  <port>9</port>
+$(for ((i=0; i<$CHUNK_COUNT; i++)); do
+echo "<txt-record value-format=\"text\">c${i}=${LEXID_CERT_DER_CHUNKS[$i]}</txt-record>"
+done)
+</service>
+</service-group>
+EOF
+
+# Cleanup runtime directory, if necessary
+if [ -n "${RUNTIME_DIRECTORY_CLEANUP:-}" ]; then
+        rm "${LEXID_CERT_PRIVATECOPY}"
+        rm "${LEXID_CERT_DER_PRIVATECOPY}"
+        rmdir "${RUNTIME_DIRECTORY}"
+fi
+
+# Apply configuration, and request restart of systemd-hostnamed (if ready to start)
+# TODO make netplan apply conditional. Check 'netplan status' to see if anything changes first
+netplan apply
+tee $LEXID_OUTPUT >/dev/null <<<"$LEXID"
+if systemctl is-active --quiet systemd-hostnamed.socket; then
+	systemctl restart systemd-hostnamed.service --no-block
+fi
